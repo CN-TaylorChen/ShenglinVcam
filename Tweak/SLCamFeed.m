@@ -410,8 +410,12 @@ typedef struct {
 static const CFAbsoluteTime SLV_KEY_STABLE_SEC = 0.8;
 
 // 偏差超过这个就一刀对齐。正常稳态只有「生产端领跑水位」那 100ms 左右的固定
-// 差，超过 120ms 说明真的错开了。
-static const double SLV_AUDIO_SYNC_TOL = 0.12;
+// 差，超过 200ms 说明真的错开了。
+//
+// 0.3.62：从 120ms 放到 200ms。0.3.61 的日志里每 10 秒对齐 2~3 次，
+//「挪 -145ms / -139ms / -413ms」——每次挪位都是一次内容跳跃，紧跟着一声接缝。
+// 200ms 以内对唇形几乎看不出来，但能把这几次跳跃省掉。
+static const double SLV_AUDIO_SYNC_TOL = 0.20;
 // 每个消费者最多这么频繁检查一次（音频实时线程，别每包都算）
 static const double SLV_AUDIO_SYNC_CHECK = 0.25;
 #define SLV_AUDIO_TS_MAX 512
@@ -450,9 +454,14 @@ typedef struct {
     // 样本，下一包开头和它差得远就做 8ms 淡入，把台阶抹平。
     int32_t lastVal[2];     // 上一包最后一个样本（最多两声道，按 int16 满刻度归一）
     BOOL hasLast;
-    float gain;             // 上一包用的限幅增益（1.0 = 没限幅），做块间渐变用
+    float gain;             // 当前生效的响度增益（1.0 = 原样）
     NSUInteger splices;     // 这个消费者累计做了多少次接缝淡入
-    NSUInteger limits;      // 累计限幅次数
+    NSUInteger limits;      // 累计软限幅包数
+
+    // 0.3.62：响度规整改成闭环慢速 AGC，必须自己带状态。
+    // agcRms 是「输出侧 RMS」的平滑包络，agcBlocks 是距离上次更新增益的包数。
+    float agcRms;
+    NSUInteger agcBlocks;
 
     // 0.3.58：接缝改成「事件驱动」。
     //
@@ -524,28 +533,54 @@ static inline void SLVSetSample(uint8_t *b, size_t i, BOOL isFloat, float v) {
     ((int16_t *)b)[i] = (int16_t)lrintf(v * 32767.0f);
 }
 
-/// 送话音量目标：-18 dBFS RMS。
+/// 送话音量目标：-20 dBFS RMS。
 ///
 /// 素材是短视频音乐，RMS 常在 -5 dBFS 上下（几乎满刻度）。这个电平直接进语音
 /// 编码器（单声道、低码率）会被压碎，再经对端 AGC / 降噪就是破音、机器人音、
 /// 嗡嗡声 —— 也就是用户说的「很大的杂音」。降到语音域，编码器才工作在它设计的
 /// 位置上；同时峰值也自动远离满刻度，硬削波不再发生。
-static const float SLV_TALK_RMS = 0.1259f;      // 10^(-18/20)
-static const float SLV_TALK_GAIN_MIN = 0.15f;   // 最多衰减 16dB（再低说明素材本来就很轻）
-static const float SLV_TALK_GAIN_MAX = 3.0f;    // 最多放大 9.5dB
-static const float SLV_PEAK_CEIL = 0.891f;      // -1 dBFS
+///
+/// 0.3.62：目标从 -18 收到 -20，放大上限从 +9.5dB 收到 +6dB。
+/// 0.3.61 的日志里增益长期顶在 +9.5dB（上限），而注进对端的电平只有 -50dBFS ——
+/// 说明那不是「素材轻，需要放大」，而是**估计被尖峰带偏了**。顶格放大只会把
+/// 那些尖峰一起放大，越听越刺耳。
+static const float SLV_TALK_RMS = 0.1000f;      // 10^(-20/20)
+static const float SLV_TALK_GAIN_MIN = 0.25f;   // 最多衰减 12dB
+static const float SLV_TALK_GAIN_MAX = 2.0f;    // 最多放大 6dB
+/// 噪声门：-45 dBFS 以下不参与增益估计。
+/// 静音段 / 补零段进来时不能把增益顶到上限，否则音乐一进来就得花一整秒往回压。
+static const float SLV_AGC_GATE_RMS = 0.00562f; // 10^(-45/20)
+/// 软膝限幅：膝点 0.9，渐近 0.99。
+/// 不再用「把整包增益改成 0.891/peak」—— 那个做法每包都会在包边界留一个台阶，
+/// 20ms 一次的幅度台阶听感就是刺啦。改成逐样本软限幅，增益保持不动。
+static const float SLV_PEAK_KNEE = 0.90f;
+static const float SLV_PEAK_CEIL = 0.99f;
+/// 接缝淡入时长。0.3.61 是 40ms，而一包只有 20ms —— fade 每次都被夹成整包，
+/// 等于把这一包整体改写成「从上一个样本插值过来的一条斜坡」。切一次就是一声「嘟」。
+static const double SLV_SEAM_SEC = 0.005;       // 5ms
+
+/// 软膝限幅：|x| <= 0.9 原样通过，以上按双曲形式压向 0.99。
+/// 一阶导数在膝点连续，不会在波形上留下折角（折角就是宽频谐波 = 沙沙声）。
+static inline float SLVSoftClip(float x) {
+    float ax = x < 0 ? -x : x;
+    if (ax <= SLV_PEAK_KNEE) return x;
+    float room = SLV_PEAK_CEIL - SLV_PEAK_KNEE;
+    float over = ax - SLV_PEAK_KNEE;
+    float y = SLV_PEAK_KNEE + room * over / (over + room);
+    return x < 0 ? -y : y;
+}
+
 
 /// 就地处理一包已经填好的 PCM：先做响度规整，再在接缝处淡入。
 ///
 /// 为什么是「就地」：这包数据是我们自己 memcpy 出来的副本，改它不影响池子，
 /// 也不会让下一个消费者读到被改过的内容。
 ///
-/// 返回位掩码：1 = 做了接缝淡入，2 = 触发了峰值兜底，0 = 这包本来就很干净。
+/// 返回位掩码：1 = 做了接缝淡入，2 = 触发了软限幅，0 = 这包本来就很干净。
 static NSUInteger SLVPolishChunk(uint8_t *bytes, size_t len,
                                 const AudioStreamBasicDescription *a,
-                                int32_t *lastVal, BOOL *hasLast, float *gainInOut,
-                                BOOL jumped) {
-    if (!bytes || !len || !a || a->mBytesPerFrame == 0) return 0;
+                                SLVAudioConsumer *cons, BOOL jumped) {
+    if (!bytes || !len || !a || !cons || a->mBytesPerFrame == 0) return 0;
 
     BOOL isFloat = (a->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
     UInt32 bits = a->mBitsPerChannel;
@@ -564,15 +599,7 @@ static NSUInteger SLVPolishChunk(uint8_t *bytes, size_t len,
 
     NSUInteger did = 0;
 
-    // ---- ① 响度规整：把这一包拉到语音域 ----
-    //
-    // 0.3.56 做的是「超过 -1 dBFS 就整块缩小」。但素材 RMS 本来就是 -5 dBFS，
-    // 峰值≈1.0，那套逻辑只降 1dB —— 削波是没了，响度一点没降，对端听到的
-    // 依然是被编码器压碎的近满幅音乐。
-    //
-    // 现在按 RMS 求增益，并且用非对称时间常数：素材太响时 40ms 就压下去，
-    // 太轻时 260ms 慢慢抬。关键是块内增益基本恒定 —— 0.3.56 那种逐包
-    // 0.9↔0.95 抖动等于给信号加 50Hz 幅度调制，听感是沙沙/发颤。
+    // ---- ① 量这一包 ----
     double sum = 0;
     float peak = 0.0f;
     size_t nsamp = len / bps;
@@ -584,71 +611,119 @@ static NSUInteger SLVPolishChunk(uint8_t *bytes, size_t len,
     }
     double rms = nsamp ? sqrt(sum / (double)nsamp) : 0.0;
 
-    float ideal = 1.0f;
-    if (rms > 1e-4) {
-        ideal = (float)(SLV_TALK_RMS / rms);
+    // ---- ② 增益估计：闭环、慢速、带门限、带限速 ----
+    //
+    // 0.3.61 及以前是「每包按 RMS 立刻算一个理想增益」，再加一层「峰值超了就把
+    // 整包增益改成 0.891/peak」。在真实素材上这两条会互相喂：
+    //
+    //   · 静音段 / 偶发咔哒的 RMS 很低 → 理想增益顶到 +9.5dB
+    //   · 音乐一进来，放大后的峰值撞满刻度 → 整包增益又被压回去
+    //
+    // 于是 20ms 一个台阶，增益在 +9.5dB ↔ 0dB 之间抽（0.3.61 日志里就是这样），
+    // 听感就是刺啦、发颤、爆响 —— 用户说的「有时候很刺耳」。
+    //
+    // 现在只认「实际送出去的 RMS」（agcRms * prev），每 25 包（约 0.5 秒）动一次，
+    // 一次最多升 0.7dB、最多降 6dB。中间这 24 包增益完全恒定。
+    float prev = (cons->gain > 0.0f) ? cons->gain : 1.0f;
+    float want = prev;
+
+    if (rms >= SLV_AGC_GATE_RMS) {
+        float r = (float)rms;
+        if (cons->agcRms <= 0.0f) cons->agcRms = r;
+        else cons->agcRms += (r - cons->agcRms) * 0.10f;
+    } else {
+        // 静音段：包络慢慢回落，别把「上一次很响」永远记着
+        cons->agcRms *= 0.98f;
+        if (cons->agcRms < 1e-6f) cons->agcRms = 0.0f;
+    }
+
+    // 新接上的 unit（gain 从 0 起）：这一包就按它自己的响度定一个起点，
+    // 别让它先顶着原始音量的满幅音乐出半秒 —— 那半秒最容易在通话里炸一下。
+    if (cons->gain <= 0.0f && cons->agcRms > 0.0f) {
+        float ideal = SLV_TALK_RMS / cons->agcRms;
         if (ideal < SLV_TALK_GAIN_MIN) ideal = SLV_TALK_GAIN_MIN;
         if (ideal > SLV_TALK_GAIN_MAX) ideal = SLV_TALK_GAIN_MAX;
+        prev = ideal;
+        want = ideal;
     }
 
-    // gainInOut <= 0 表示「这个消费者还没定过增益」（新接上的 unit）——
-    // 直接用它自己的 ideal，不要让前 100ms 顶着满幅音乐出声。
-    float prev = (*gainInOut > 0.0f) ? *gainInOut : ideal;
-    float want = prev;
-    if (rms > 1e-4) {
-        double tau = (ideal < prev) ? 0.040 : 0.260;
-        double alpha = 1.0 - exp(-(double)frames / (a->mSampleRate * tau));
-        if (alpha > 1.0) alpha = 1.0;
-        want = prev + (ideal - prev) * (float)alpha;
+    if (++cons->agcBlocks >= 25) {
+        cons->agcBlocks = 0;
+        if (cons->agcRms > 0.0f) {
+            float outRms = cons->agcRms * prev;
+            if (outRms > 1e-6f) {
+                float ideal = prev * (SLV_TALK_RMS / outRms);
+                if (ideal < SLV_TALK_GAIN_MIN) ideal = SLV_TALK_GAIN_MIN;
+                if (ideal > SLV_TALK_GAIN_MAX) ideal = SLV_TALK_GAIN_MAX;
+                if (ideal > prev * 1.084f) ideal = prev * 1.084f;    // 一次最多 +0.7dB
+                if (ideal < prev * 0.5f)   ideal = prev * 0.5f;      // 一次最多 -6dB
+                want = ideal;
+            }
+        } else {
+            // 长期静音：慢慢回到 1.0，不要一直挂着放大状态
+            want = prev + (1.0f - prev) * 0.25f;
+        }
     }
 
-    // ---- ② 峰值兜底 ----
-    // 规整之后峰值一般远低于满刻度，只有极短促的瞬态（鼓、镲）才会顶到。
-    // 这里把整包增益压到刚好不削波，并把状态一起压下去；下一包靠 ① 的慢放
-    // 回升，所以不会每包在 0.9↔0.95 之间反复。
-    if (peak > 1e-6f && peak * want > SLV_PEAK_CEIL) {
-        want = SLV_PEAK_CEIL / peak;
-        did |= 2;
-    }
+    // ---- ③ 施加增益 + 软限幅 ----
+    //
+    // 增益是慢变量（每 0.5 秒最多 0.7dB），包内几乎恒定；只在包首 2ms 做一次
+    // prev → want 的过渡，把包边界可能的那一点台阶抹平。
+    //
+    // 峰值不再改增益 —— 逐样本软膝压到 0.99 以下。增益不动就不会有包间台阶，
+    // 也不会有 20ms 级的幅度调制。
+    BOOL limited = NO;
+    uint32_t ramp = (uint32_t)(a->mSampleRate * 0.002);
+    if (ramp < 8) ramp = 8;
+    if (ramp > frames) ramp = (uint32_t)frames;
 
-    // ---- ③ 施加增益（块内从上一包线性过渡到本包）----
-    // want 本身就是慢变量，这一步只是把包边界的微小差值抹平，不会产生调制。
-    if (fabsf(want - 1.0f) > 1e-4f || fabsf(prev - 1.0f) > 1e-4f) {
+    BOOL needGain = (fabsf(want - 1.0f) > 1e-4f) || (fabsf(prev - 1.0f) > 1e-4f)
+                    || (peak > SLV_PEAK_KNEE);
+    if (needGain) {
+        BOOL fadeIn = fabsf(want - prev) > 1e-4f;
         for (size_t f = 0; f < frames; f++) {
-            float g = prev + (want - prev) * (float)(f + 1) / (float)frames;
+            float g = want;
+            if (fadeIn && f < ramp) {
+                g = prev + (want - prev) * (float)(f + 1) / (float)ramp;
+            }
             for (UInt32 c = 0; c < ch; c++) {
                 size_t i = f * ch + c;
-                SLVSetSample(bytes, i, isFloat, SLVGetSample(bytes, i, isFloat) * g);
+                float v = SLVGetSample(bytes, i, isFloat) * g;
+                if (v > SLV_PEAK_KNEE || v < -SLV_PEAK_KNEE) limited = YES;
+                SLVSetSample(bytes, i, isFloat, SLVSoftClip(v));
             }
         }
     }
-    *gainInOut = want;
+    if (limited) did |= 2;
+    cons->gain = want;
 
     // ---- ④ 接缝淡入 ----
     //
     // 0.3.58：主判据换成事件。`jumped` 为真表示这一包之前确实发生过位置跳变
     //（重建 reader / 对齐挪位 / 追帧丢弃 / 硬切），波形在这里必然有个台阶。
     //
-    // 波形只做兜底：阈值 0.55（≈ -5 dBFS 的相邻样本跳变）。整幅跳变才会到这里，
-    // 鼓点、镲那类真实瞬态（0.25 上下）不再被误判 —— 0.3.57 的日志里 10 秒误判
-    // 35 次，每次都白套一个 40ms 淡入，把鼓点削成了渐强。
+    // 0.3.62：淡入收到 5ms，并且改成「乘以斜坡」，不再从上一包尾部样本插值。
+    // 一包只有 20ms，40ms 的 fade 每次都被夹成整包 —— 那等于把整包内容改写成
+    // 一条从上一包尾部滑过来的斜坡，听感是一声「嘟」。5ms 乘性淡入只压掉包首
+    // 那一瞬，内容还在，台阶也没了。
+    //
+    // 波形兜底阈值 0.55（≈ -5 dBFS 的相邻样本跳变）。整幅跳变才会到这里，
+    // 鼓点、镲那类真实瞬态（0.25 上下）不会被误判。
     float cur0 = SLVGetSample(bytes, 0, isFloat);
     BOOL seam = jumped;
-    if (!seam && *hasLast && fabsf(cur0 - lastVal[0] / 32768.0f) > 0.55f) {
+    if (!seam && cons->hasLast && fabsf(cur0 - cons->lastVal[0] / 32768.0f) > 0.55f) {
         seam = YES;
     }
     if (seam && frames >= 2) {
-        uint32_t fade = (uint32_t)(a->mSampleRate * 0.040);
-        if (fade < 16) fade = 16;
+        uint32_t fade = (uint32_t)(a->mSampleRate * SLV_SEAM_SEC);
+        if (fade < 8) fade = 8;
         if (fade > frames) fade = (uint32_t)frames;
         for (uint32_t f = 0; f < fade; f++) {
             float w = (float)(f + 1) / (float)fade;
             w = w * w * (3.0f - 2.0f * w);        // smoothstep，两端都不带折角
             for (UInt32 c = 0; c < ch; c++) {
                 size_t i = (size_t)f * ch + c;
-                float pv = (c < 2 ? lastVal[c] : lastVal[0]) / 32768.0f;
-                float v = SLVGetSample(bytes, i, isFloat);
-                SLVSetSample(bytes, i, isFloat, pv + (v - pv) * w);
+                SLVSetSample(bytes, i, isFloat, SLVGetSample(bytes, i, isFloat) * w);
             }
         }
         did |= 1;
@@ -657,9 +732,9 @@ static NSUInteger SLVPolishChunk(uint8_t *bytes, size_t len,
     // ---- 记住本包最后一个样本，下一包拿它比 ----
     for (UInt32 c = 0; c < ch; c++) {
         float v = SLVGetSample(bytes, (frames - 1) * ch + c, isFloat);
-        lastVal[c < 2 ? c : 0] = (int32_t)lrintf(v * 32768.0f);
+        cons->lastVal[c < 2 ? c : 0] = (int32_t)lrintf(v * 32768.0f);
     }
-    *hasLast = YES;
+    cons->hasLast = YES;
     return did;
 }
 
@@ -934,6 +1009,8 @@ static NSUInteger SLVPolishChunk(uint8_t *bytes, size_t len,
         _audioConsumers[i].cursor = 0;
         _audioConsumers[i].hasLast = NO;      // 换了素材，上一包的样本值不再有意义
         _audioConsumers[i].gain = 1.0f;
+        _audioConsumers[i].agcRms = 0.0f;      // 0.3.62：响度估计重新收敛
+        _audioConsumers[i].agcBlocks = 0;
     }
     _running = (_sourcePath.length > 0);
     BOOL run = _running;
@@ -2400,12 +2477,25 @@ BOOL SLVCamIsMomoProcess(void) {
     if (d < 0) d = 0;
     NSUInteger off = m.off + (NSUInteger)d;
     if (off > _audioPCM.length) off = _audioPCM.length;
+
+    // 0.3.62：偏移必须落在整帧边界上。
+    //
+    // 池子是按「帧」排的（16k 单声道 float32 时 4B 一帧），而这里算出来的是任意
+    // 字节数。以前直接把它当游标，只要有一次对齐跳位/换素材落点不是 4 的倍数，
+    // 之后每一次 memcpy 都从「半个样本」开始读 —— float32 被错位四个字节的一半，
+    // 出来的就是持续的爆裂声。日志上一切正常（水位、丢 0 字节、电平都有），
+    // 只有「有的时候」刺耳 —— 因为必须先发生一次不对齐的跳位。
+    UInt32 bpf = _audioDstASBD.mBytesPerFrame;
+    if (bpf > 1) off -= off % bpf;
     return (NSInteger)off;
 }
 
 /// 从池子头部剪掉 cut 个字节。时间轴标记和所有消费者游标一起平移。
 /// 调用方必须已持有 _lock。
 - (void)sl_trimPoolLocked:(NSUInteger)cut {
+    // 0.3.62：同样按整帧剪。剪半个样本等于把后面所有内容整体错位。
+    UInt32 bpf = _audioDstASBD.mBytesPerFrame;
+    if (bpf > 1) cut -= cut % bpf;
     if (cut == 0 || cut > _audioPCM.length) return;
     [_audioPCM replaceBytesInRange:NSMakeRange(0, cut) withBytes:NULL length:0];
 
@@ -2481,6 +2571,8 @@ BOOL SLVCamIsMomoProcess(void) {
             _audioConsumers[i].cursor = 0;
             _audioConsumers[i].hasLast = NO;      // 新格式的第一个样本没有可比对象
             _audioConsumers[i].gain = 1.0f;
+        _audioConsumers[i].agcRms = 0.0f;      // 0.3.62：响度估计重新收敛
+        _audioConsumers[i].agcBlocks = 0;
         }
         _audioFormatJumps++;
         SLVLog(@"音频: 目标格式切换 #%lu → %.0fHz %uch %uB/帧（池已清空：旧格式字节不能按新标尺读）",
@@ -2610,6 +2702,8 @@ BOOL SLVCamIsMomoProcess(void) {
     // 理想增益，免得新 unit 接上前 100ms 顶着满幅音乐出声。
     _audioConsumers[slot].hasLast = NO;
     _audioConsumers[slot].gain = 0.0f;
+    _audioConsumers[slot].agcRms = 0.0f;      // 0.3.62：从这一包重新开始估
+    _audioConsumers[slot].agcBlocks = 0;
     _audioConsumers[slot].lastVal[0] = 0;
     _audioConsumers[slot].lastVal[1] = 0;
     _audioConsumers[slot].splices = 0;
@@ -2818,7 +2912,7 @@ BOOL SLVCamIsMomoProcess(void) {
         // 「增益 0dB」说明素材已经落在语音域。这是判断送话音量对不对最直接的一个数。
         float g = _audioConsumers[slot].gain;
         double gainDb = (g > 1e-4f) ? 20.0 * log10((double)g) : 0.0;
-        SLVLogRT(@"音频: 水位 %lums · 丢 %lu 字节 · 第 %lu 包 · 消费者 %d 个 · 音画偏差 %+.0fms · 生产 %+.0fms · 增益 %+.1fdB · 对齐 %lu 次 · 跳帧 %lu · 硬切 %lu · 接缝 %lu · 限幅 %lu",
+        SLVLogRT(@"音频: 水位 %lums · 丢 %lu 字节 · 第 %lu 包 · 消费者 %d 个 · 音画偏差 %+.0fms · 生产 %+.0fms · 增益 %+.1fdB · 对齐 %lu 次 · 跳帧 %lu · 硬切 %lu · 接缝 %lu · 软限 %lu",
                 (unsigned long)(mine * 1000 / _audioBytesPerSecond),
                 (unsigned long)_audioDropped, (unsigned long)_audioCalls, _audioConsumerCount,
                 driftMs, prodMs, gainDb, (unsigned long)_audioSyncJumps,
@@ -2859,10 +2953,7 @@ BOOL SLVCamIsMomoProcess(void) {
     _audioConsumers[slot].seenEpoch = _audioJumpEpoch;
 
     NSUInteger polished = SLVPolishChunk((uint8_t *)chunk.mutableBytes, numBytes, asbd,
-                                         _audioConsumers[slot].lastVal,
-                                         &_audioConsumers[slot].hasLast,
-                                         &_audioConsumers[slot].gain,
-                                         jumped);
+                                         &_audioConsumers[slot], jumped);
     if (polished & 1) {
         _audioConsumers[slot].splices++;
         _audioSplices++;
